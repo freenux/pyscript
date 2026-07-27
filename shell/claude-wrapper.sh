@@ -9,7 +9,7 @@ PROXY_URL="http://127.0.0.1:15236"
 CLAUDE_BIN="~/.local/bin/claude"
 
 # 3. AWS Bedrock settings
-ENABLE_BEDROCK=true
+ENABLE_BEDROCK=false
 # Duration for temporary tokens in seconds; default 3600 (1 hour), max 129600 (36 hours)
 TOKEN_DURATION=3600
 
