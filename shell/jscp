@@ -1,0 +1,526 @@
+#!/bin/sh
+#
+# jscp — 从 JumpServer 堡垒机(stary)后面的 AWS 服务器下载文件 (scp 风格)
+#
+#   jscp data01:/data/logs/app.log .        下载单个文件到当前目录
+#   jscp 172.31.61.41:/tmp/a.txt .          直接用 IP
+#   jscp data01:/data/logs/app.log ./a.log  下载并改名
+#   jscp duser@web01:/opt/app ./backup      指定系统用户; 目录整个递归下载
+#   jscp data01:'/var/log/*.log' ./logs     通配符(必须加引号, 交给远端展开)
+#   jscp d1:/a.txt d2:/b.txt ./dir          多个来源, 最后一个参数是本地目标
+#   jscp -l                                 列出所有有权限的主机
+#   jscp -R                                 刷新主机缓存
+#   jscp --mfa 123456 data01:/tmp/a.txt .   首次建连时自动提交 MFA 动态口令
+#
+# 原理: JumpServer(koko) 自带 SFTP 子系统, 目录树是
+#   /<组织>/<节点>/<主机名>[/<系统用户>]/<远端绝对路径>
+# (只有一个系统用户的主机会少掉<系统用户>这一层, 由 koko 自己拍平)
+# 所以传输本身用系统自带的 sftp 即可, 不需要 expect 驱动菜单。
+# 前缀由脚本自动查表补全, 缓存在 ~/.jscp_assets 和 ~/.jscp_sysusers。
+#
+# SFTP 目录树里只有主机名没有 IP, 所以 IP 是从 jssh -l (堡垒机资产表)
+# 拿的, 一并存进 ~/.jscp_assets; 没有 jssh 时只是不能用 IP, 其余照常。
+#
+# 依赖: ~/.ssh/config 里的 Host stary (含 ControlMaster/ControlPersist)
+# 相关: jssh — 同一台堡垒机的登录/执行命令脚本
+#
+
+set -u
+
+JUMP="stary"
+HOSTS_FILE="$HOME/.jssh_hosts"
+CACHE_FILE="$HOME/.jscp_assets"
+SYSU_FILE="$HOME/.jscp_sysusers"
+CACHE_TTL_MIN=720          # 主机缓存有效期(分钟), 过期自动重扫
+
+# 资产 IP 表要靠 jssh 走一次堡垒机菜单; 优先用同目录下的那个
+JSSH_BIN=""
+for _c in "$(dirname -- "$0")/jssh" jssh; do
+    if command -v "$_c" >/dev/null 2>&1; then
+        JSSH_BIN=$_c
+        break
+    fi
+done
+
+die() {
+    printf 'jscp: %s\n' "$1" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+用法: jscp [选项] [<系统用户>@]<主机>:<远端绝对路径>... [本地路径]
+
+  -m, --mfa <code>      建立复用连接时提交 MFA 动态口令(6 位)
+  -p, --preserve        保留远端文件的修改时间和权限
+  -r, --recursive       兼容 scp 的写法; 目录本来就会递归下载, 可省略
+  -l, --list            列出所有有权限的主机
+  -R, --refresh         强制刷新主机缓存(~/.jscp_assets)
+  -v, --verbose         打印解析出的堡垒机路径
+  -h, --help            显示本帮助
+
+说明:
+  * 主机写 JumpServer 里的主机名(如 data01/web01)或 IP, 用 jscp -l 查看;
+    也可以直接写完整堡垒机路径, 如 Default/web/web01 。
+  * 主机上有多个系统用户时要写 <系统用户>@<主机>, 只有一个时可省略。
+  * 远端路径按远端根目录 / 算绝对路径, 不支持 ~ 。
+  * 通配符要用单引号包住, 否则会被本地 shell 先展开。
+  * 别名表 ~/.jssh_hosts (与 jssh 共用) 里的别名和默认系统用户同样可用。
+EOF
+}
+
+# ---------------------------------------------------------------- 参数
+
+mfa=""
+verbose=0
+dolist=0
+refresh=0
+getopt_flags="-r"          # 目录/通配符一律递归, 对普通文件无副作用
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        -m|--mfa)
+            [ $# -ge 2 ] || die "选项 $1 缺少 MFA 动态口令"
+            mfa=$2
+            case $mfa in
+                ''|*[!0-9]*) die "MFA 动态口令必须是 6 位数字" ;;
+            esac
+            [ ${#mfa} -eq 6 ] || die "MFA 动态口令必须是 6 位数字"
+            shift 2 ;;
+        -p|--preserve)  getopt_flags="$getopt_flags -p"; shift ;;
+        -r|--recursive) shift ;;
+        -l|--list)      dolist=1;  shift ;;
+        -R|--refresh)   refresh=1; shift ;;
+        -v|--verbose)   verbose=1; shift ;;
+        -h|--help)      usage; exit 0 ;;
+        --)             shift; break ;;
+        -*)             die "未知选项: $1" ;;
+        *)              break ;;
+    esac
+done
+
+# ---------------------------------------------------------------- 复用连接
+#
+# 与 jssh 完全一致: stary 已配 ControlMaster auto / ControlPersist 240m,
+# 复用 socket 活着 -> 后续 sftp 免认证。
+
+# ssh -O check 把 "Master running" 写到 stderr, 这里只看退出码。
+master_alive() {
+    ssh -O check "$JUMP" >/dev/null 2>&1
+}
+
+ensure_master() {
+    master_alive && return 0
+
+    if [ -n "$mfa" ]; then
+        printf 'jscp: 使用 MFA 建立到 %s 的复用连接(之后 4 小时免认证)...\n' "$JUMP" >&2
+        # 认证阶段全程静默, 避免服务端意外回显动态口令。
+        JSCP_JUMP="$JUMP" JSCP_MFA="$mfa" expect - <<'EXPECT_EOF' >/dev/null 2>&1
+set jump $env(JSCP_JUMP)
+set code $env(JSCP_MFA)
+log_user 0
+set timeout 60
+set sent 0
+spawn -noecho ssh -MNf $jump
+expect {
+    -re {(?i)(verification([ -]?code)?|one[ -]?time([ -]?password)?|mfa|otp|动态口令|验证码)[^:\r\n]*[:：][ \t]*$} {
+        if {$sent} { catch { close }; catch { wait }; exit 1 }
+        send -- "$code\r"; set sent 1; exp_continue
+    }
+    -re {(?i)(password|passcode|密码)[^:\r\n]*[:：][ \t]*$} {
+        if {$sent} { catch { close }; catch { wait }; exit 1 }
+        send -- "$code\r"; set sent 1; exp_continue
+    }
+    -re {(?i)(permission denied|authentication failed|认证失败)} {
+        catch { close }; catch { wait }; exit 1
+    }
+    eof     {}
+    timeout { catch { close }; catch { wait }; exit 1 }
+}
+catch { wait }
+exit 0
+EXPECT_EOF
+    else
+        printf 'jscp: 建立到 %s 的复用连接(需输入一次密码/动态口令, 之后 4 小时免认证)...\n' "$JUMP" >&2
+        ssh -MNf "$JUMP" || true
+    fi
+
+    master_alive || die "无法连接跳板机 $JUMP
+     请在终端手动执行一次: ssh -MNf $JUMP
+     或带上动态口令: jscp --mfa 123456 ..."
+}
+
+# ---------------------------------------------------------------- 路径转义
+#
+# sftp 有自己的一套参数解析: 空格要用反斜杠转义。
+# 但远端路径不能加引号 —— 加了引号通配符就不展开了。
+
+sftp_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/ /\\ /g; s/"/\\"/g'
+}
+
+# ---------------------------------------------------------------- 资产扫描
+#
+# 从 stdin 逐行读目录, 一次 sftp 会话里批量 ls, 输出 "<权限>\t<完整路径>"。
+# 只输出目录项。
+
+sftp_ls_dirs() {
+    sed 's/\\/\\\\/g; s/ /\\ /g; s/^/ls -l /' \
+        | sftp -b - "$JUMP" 2>/dev/null \
+        | awk '
+            /^sftp> ls -l /{
+                p = substr($0, length("sftp> ls -l ") + 1)
+                gsub(/\\ /, " ", p)
+                gsub(/\\\\/, "\\", p)
+                parent = p
+                next
+            }
+            $1 ~ /^d/ && NF >= 9 {
+                name = $9
+                for (i = 10; i <= NF; i++) name = name " " $i
+                if (name == "." || name == "..") next
+                full = (parent == "/") ? "/" name : parent "/" name
+                print $1 "\t" full
+            }'
+}
+
+# JumpServer 的 SFTP 目录树: /<组织>/<节点>[/<子节点>]/<主机>/...
+# 节点是虚拟目录(只读, dr--), 主机目录带写位(drw-)。
+# 靠这个区分, 才能避免为了"看一眼"而真的 ssh 进每台机器。
+build_cache() {
+    ensure_master
+    printf 'jscp: 正在扫描堡垒机资产列表(缓存到 %s)...\n' "$CACHE_FILE" >&2
+
+    tmp="$CACHE_FILE.$$"
+    : > "$tmp" || die "无法写入 $tmp"
+
+    orgs=$(printf '/\n' | sftp_ls_dirs | cut -f2-)
+    [ -n "$orgs" ] || { rm -f "$tmp"; die "堡垒机上没有列出任何组织, 请确认账号权限"; }
+
+    lvl2=$(printf '%s\n' "$orgs" | sftp_ls_dirs)
+
+    # 带写位的是主机, 直接入库; 只读的是节点, 再下一层
+    printf '%s\n' "$lvl2" | awk -F'\t' '
+        $1 ~ /^d.w/ {
+            n = $2; sub(/.*\//, "", n)
+            print n "\t" $2
+        }' >> "$tmp"
+
+    nodes=$(printf '%s\n' "$lvl2" | awk -F'\t' '$1 !~ /^d.w/ {print $2}')
+    if [ -n "$nodes" ]; then
+        printf '%s\n' "$nodes" | sftp_ls_dirs | awk -F'\t' '
+            {
+                n = $2; sub(/.*\//, "", n)
+                print n "\t" $2
+            }' >> "$tmp"
+    fi
+
+    if [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        die "没有扫描到任何主机, 请确认账号在 JumpServer 上有资产权限"
+    fi
+
+    # 补上 IP 列(SFTP 目录树里没有 IP, 只能从堡垒机资产表拿)
+    ipmap="$tmp.ip"
+    : > "$ipmap"
+    if [ -n "$JSSH_BIN" ]; then
+        "$JSSH_BIN" -l 2>/dev/null | awk -F'|' '
+            NF >= 3 {
+                name = $2; ip = $3
+                gsub(/^[ \t]+|[ \t]+$/, "", name)
+                gsub(/^[ \t]+|[ \t]+$/, "", ip)
+                if (name != "" && ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)
+                    print name "\t" ip
+            }' > "$ipmap"
+    fi
+    if [ ! -s "$ipmap" ]; then
+        printf 'jscp: 未能取得资产 IP 表%s, 本次缓存只能按主机名查\n' \
+            "$([ -n "$JSSH_BIN" ] || printf '(没找到 jssh)')" >&2
+    fi
+
+    awk -F'\t' -v OFS='\t' '
+        NR == FNR { ip[tolower($1)] = $2; next }
+        { k = tolower($1); print $1, $2, (k in ip ? ip[k] : "") }
+    ' "$ipmap" "$tmp" | sort -u -o "$tmp.out" -
+    rm -f "$ipmap"
+    mv "$tmp.out" "$CACHE_FILE"
+    rm -f "$tmp" "$SYSU_FILE"
+}
+
+ensure_cache() {
+    if [ "$refresh" -eq 1 ] || [ ! -s "$CACHE_FILE" ]; then
+        build_cache
+        refresh=0
+        return
+    fi
+    # 缓存过期(主机可能新增/下线)就重扫
+    if [ -n "$(find "$CACHE_FILE" -mmin +"$CACHE_TTL_MIN" 2>/dev/null)" ]; then
+        build_cache
+    fi
+}
+
+# ---------------------------------------------------------------- 主机解析
+
+# 别名表与 jssh 共用: 每行 "别名 IP [默认系统用户]"
+alias_lookup() {
+    [ -r "$HOSTS_FILE" ] || return 0
+    awk -v t="$1" '
+        /^[ \t]*(#|$)/ { next }
+        $1 == t { print $2; exit }
+    ' "$HOSTS_FILE"
+}
+
+alias_sysuser() {
+    [ -r "$HOSTS_FILE" ] || return 0
+    awk -v t="$1" '
+        /^[ \t]*(#|$)/ { next }
+        $1 == t && NF > 2 { print $3; exit }
+    ' "$HOSTS_FILE"
+}
+
+# 缓存每行: <主机名>\t<堡垒机路径>\t<IP>
+# 主机名和 IP 都能查, 精确匹配优先于模糊匹配 —— 否则 "test" 会被
+# test-106/testsrv03 带偏, 明明有一台就叫 test。
+cache_match() {   # $1=主机名或IP $2=exact|fuzzy
+    if [ "$2" = exact ]; then
+        awk -F'\t' -v t="$1" '
+            tolower($1) == tolower(t) || $3 == t { print $2 }' "$CACHE_FILE"
+    else
+        awk -F'\t' -v t="$1" '
+            index(tolower($1), tolower(t)) || ($3 != "" && index($3, t)) { print $2 }
+        ' "$CACHE_FILE"
+    fi
+}
+
+resolve_host() {   # 主机名/IP/别名 -> 堡垒机上的主机目录
+    _t=$1
+
+    # 用户直接给了完整堡垒机路径, 原样使用
+    case $_t in
+        */*) printf '/%s' "${_t#/}"; return 0 ;;
+    esac
+
+    ensure_cache
+
+    _hit=$(cache_match "$_t" exact)
+    if [ -z "$_hit" ]; then
+        _al=$(alias_lookup "$_t")
+        [ -n "$_al" ] && _hit=$(cache_match "$_al" exact)
+    fi
+    [ -z "$_hit" ] && _hit=$(cache_match "$_t" fuzzy)
+
+    _n=$(printf '%s' "$_hit" | grep -c '' 2>/dev/null || printf 0)
+    if [ -z "$_hit" ]; then
+        _tip=""
+        case $_t in
+            *[0-9].[0-9]*)
+                grep -q '	[0-9]' "$CACHE_FILE" 2>/dev/null \
+                    || _tip="
+     (缓存里没有 IP 表, 如果 \"$_t\" 是 IP 请先跑 jscp -R 重建)"
+                ;;
+        esac
+        die "找不到主机 \"$_t\"(用 jscp -l 查看有权限的主机, jscp -R 刷新缓存)$_tip"
+    fi
+    if [ "$_n" -gt 1 ]; then
+        printf 'jscp: "%s" 匹配到多台主机, 请写得更精确:\n' "$_t" >&2
+        printf '%s\n' "$_hit" | sed 's/.*\//     /' >&2
+        exit 1
+    fi
+    printf '%s' "$_hit"
+}
+
+# ---------------------------------------------------------------- 系统用户
+#
+# 主机在 JumpServer 上授权了多个系统用户时, 主机目录下会多出一层系统用户目录;
+# 只有一个系统用户时 koko 会把这层拍平, 直接就是远端根目录。
+# 判断办法: 看这一层里有没有 etc/usr/var 这种根目录, 有就是已经拍平了。
+# 探测一次要真的连一次目标机, 所以结果缓存在 ~/.jscp_sysusers。
+
+sysusers_of() {   # $1=主机目录; 输出系统用户目录名(每行一个), 已拍平输出 "-"
+    _b=$1
+
+    if [ -s "$SYSU_FILE" ]; then
+        _c=$(awk -F'\t' -v b="$_b" '$1 == b { print $2 }' "$SYSU_FILE")
+        if [ -n "$_c" ]; then
+            printf '%s\n' "$_c"
+            return 0
+        fi
+    fi
+
+    ensure_master
+    _d=$(printf '%s\n' "$_b" | sftp_ls_dirs | cut -f2- | sed 's#.*/##')
+
+    # 探测失败(无权限/主机不通)时按拍平处理, 让 sftp 自己去报真正的错
+    if [ -z "$_d" ] || printf '%s\n' "$_d" | grep -qx -e etc -e usr -e var -e bin -e home; then
+        printf '%s\t-\n' "$_b" >> "$SYSU_FILE"
+        printf '%s\n' "-"
+        return 0
+    fi
+
+    printf '%s\n' "$_d" | sed "s#^#$_b	#" >> "$SYSU_FILE"
+    printf '%s\n' "$_d"
+}
+
+resolve_base() {   # $1=系统用户(可空) $2=主机 -> 远端根目录在堡垒机上的路径
+    _user=$1
+    _host=$2
+
+    _base=$(resolve_host "$_host") || exit 1
+    [ -n "$_base" ] || exit 1
+    [ -n "$_user" ] || _user=$(alias_sysuser "$_host")
+
+    _su=$(sysusers_of "$_base")
+
+    if [ "$_su" = "-" ]; then
+        if [ -n "$_user" ] && [ "$verbose" -eq 1 ]; then
+            printf 'jscp: 主机 %s 只有一个系统用户, 已忽略 "%s@"\n' "$_host" "$_user" >&2
+        fi
+        printf '%s' "$_base"
+        return 0
+    fi
+
+    if [ -z "$_user" ]; then
+        if [ "$(printf '%s\n' "$_su" | grep -c '')" -eq 1 ]; then
+            printf '%s/%s' "$_base" "$_su"
+            return 0
+        fi
+        printf 'jscp: 主机 %s 有多个系统用户, 请写成 <系统用户>@%s:/路径\n' "$_host" "$_host" >&2
+        printf '%s\n' "$_su" | sed 's/^/     /' >&2
+        exit 1
+    fi
+
+    # 先按目录名精确匹配, 再按后缀匹配(JumpServer 里目录名常带中文前缀)
+    _pick=$(printf '%s\n' "$_su" | awk -v u="$_user" 'tolower($0) == tolower(u)')
+    if [ -z "$_pick" ]; then
+        _pick=$(printf '%s\n' "$_su" | awk -v u="$_user" '
+            {
+                l = tolower($0); t = tolower(u); n = length(l) - length(t)
+                if (n >= 0 && substr(l, n + 1) == t) print
+            }')
+    fi
+
+    _pn=$(printf '%s' "$_pick" | grep -c '' 2>/dev/null || printf 0)
+    if [ -z "$_pick" ]; then
+        printf 'jscp: 主机 %s 上没有系统用户 "%s", 可用:\n' "$_host" "$_user" >&2
+        printf '%s\n' "$_su" | sed 's/^/     /' >&2
+        exit 1
+    fi
+    if [ "$_pn" -gt 1 ]; then
+        printf 'jscp: 系统用户 "%s" 在主机 %s 上有多个匹配, 请写完整:\n' "$_user" "$_host" >&2
+        printf '%s\n' "$_pick" | sed 's/^/     /' >&2
+        exit 1
+    fi
+
+    printf '%s/%s' "$_base" "$_pick"
+}
+
+# ---------------------------------------------------------------- 列表模式
+
+if [ "$dolist" -eq 1 ]; then
+    ensure_cache
+    awk -F'\t' '{ printf "%-16s %-16s %s\n", $1, $3, $2 }' "$CACHE_FILE"
+    exit 0
+fi
+
+if [ "$refresh" -eq 1 ] && [ $# -eq 0 ]; then
+    build_cache
+    printf 'jscp: 已缓存 %s 台主机\n' "$(grep -c '' "$CACHE_FILE")" >&2
+    exit 0
+fi
+
+[ $# -ge 1 ] || { usage; exit 1; }
+
+# ---------------------------------------------------------------- 参数拆分
+#
+# 最后一个不含 ':' 的参数是本地目标; 其余都是 <主机>:<路径>
+
+dest="."
+if [ $# -ge 2 ]; then
+    for last in "$@"; do :; done
+    case $last in
+        *:*) ;;
+        *)
+            dest=$last
+            # 把最后一个参数从 "$@" 里摘掉
+            n=$#
+            i=1
+            while [ "$i" -lt "$n" ]; do
+                set -- "$@" "$1"
+                shift
+                i=$((i + 1))
+            done
+            shift ;;
+    esac
+fi
+
+[ $# -ge 1 ] || die "没有指定要下载的远端文件"
+
+# 多个来源 / 目标是目录 -> lcd 到目标目录后逐个 get
+# 单个来源且目标不是已存在的目录 -> get 时直接改名
+if [ -d "$dest" ]; then
+    mode=lcd
+elif [ $# -eq 1 ]; then
+    parent=$(dirname -- "$dest")
+    [ -d "$parent" ] || die "本地目录不存在: $parent"
+    mode=rename
+else
+    die "本地目标目录不存在: $dest"
+fi
+
+# ---------------------------------------------------------------- 生成批处理
+
+ensure_master
+
+batch=$(mktemp "${TMPDIR:-/tmp}/jscp.XXXXXX") || die "无法创建临时文件"
+trap 'rm -f "$batch"' EXIT INT TERM HUP
+
+# 批处理里以 @ 开头的命令不会被 sftp 回显; verbose 时保留回显便于排错
+if [ "$verbose" -eq 1 ]; then
+    at=""
+else
+    at="@"
+fi
+
+if [ "$mode" = lcd ]; then
+    printf '%slcd %s\n' "$at" "$(sftp_escape "$dest")" >> "$batch"
+fi
+
+for spec in "$@"; do
+    case $spec in
+        *:*) ;;
+        *)   die "参数 \"$spec\" 不是 <主机>:<路径> 形式" ;;
+    esac
+    left=${spec%%:*}
+    rpath=${spec#*:}
+    case $left in
+        *@*) user=${left%%@*}; host=${left#*@} ;;
+        *)   user="";          host=$left ;;
+    esac
+    [ -n "$host" ]  || die "参数 \"$spec\" 缺少主机名"
+    [ -n "$rpath" ] || die "参数 \"$spec\" 缺少远端路径"
+
+    base=$(resolve_base "$user" "$host") || exit 1
+    [ -n "$base" ] || exit 1
+    full="$base/${rpath#/}"
+    [ "$verbose" -eq 1 ] && printf 'jscp: %s -> %s\n' "$spec" "$full" >&2
+
+    if [ "$mode" = rename ]; then
+        printf '%sget %s %s %s\n' "$at" "$getopt_flags" \
+            "$(sftp_escape "$full")" "$(sftp_escape "$dest")" >> "$batch"
+    else
+        printf '%sget %s %s\n' "$at" "$getopt_flags" "$(sftp_escape "$full")" >> "$batch"
+    fi
+done
+
+if [ "$verbose" -eq 1 ]; then
+    printf 'jscp: sftp 批处理:\n' >&2
+    sed 's/^/     /' "$batch" >&2
+fi
+
+# ---------------------------------------------------------------- 传输
+# 不重定向, 让 sftp 的进度条直接打到终端
+
+sftp -b "$batch" "$JUMP"
+rc=$?
+[ "$rc" -eq 0 ] || die "下载失败(sftp 退出码 $rc)"
+exit 0

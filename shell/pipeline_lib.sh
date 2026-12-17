@@ -3,15 +3,22 @@
 # pipeline_lib.sh — Shell Pipeline 公共函数库
 # 使用方式:
 # > source pipeline_lib.sh
-# > pipeline_init "test_pipeline" "/var/log/recall"
-# > pipeline_init "test_pipeline" "/var/log/recall" 0  # 仅写入日志文件
+# > pipeline_init "test_pipeline" "/var/log/recall"     # 默认 0: 仅写入日志文件
+# > pipeline_init "test_pipeline" "/var/log/recall" 1   # 同时输出到终端和日志文件
 # > run_step "step1" echo "hello"
 # > run_step "step2" python3 not_exist.py   # 故意失败
 # > run_step "step3" echo "world"           # 不会执行到这里
+# > try_step "step4" python3 may_fail.py || rc=$?  # 捕获退出码继续执行
+# > if ! try_step "step5" test -f /tmp/a; then log_warn "step5 failed"; fi
 # ============================================================
 
 [ -n "${_PIPELINE_LIB_LOADED:-}" ] && return 0
 _PIPELINE_LIB_LOADED=1
+
+# 兼容通过 sh / sh -x（POSIX 模式下的 Bash）加载：先关闭 posix 模式以支持进程替换
+if [ -n "${BASH_VERSION:-}" ]; then
+    set +o posix
+fi
 
 # ============================================================
 # 一、初始化
@@ -101,6 +108,26 @@ run_step() {
     PIPELINE_CURRENT_STEP="$name"
 
     "$@"
+
+    log_info "<<< DONE:  $name (耗时 $(( $(date +%s) - t_start ))s)"
+    PIPELINE_CURRENT_STEP=""
+}
+
+try_step() {
+    # 用法: try_step <步骤名> <命令> [参数...]
+    # 与 run_step 类似，但显式捕获并返回命令退出码，便于配合 if / || / && 处理而不吞错
+    local name=$1; shift
+
+    log_info ">>> START: $name"
+    local t_start=$(date +%s)
+    PIPELINE_CURRENT_STEP="$name"
+
+    local rc=0
+    "$@" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        log_error "<<< FAIL:  $name (exit=$rc, 耗时 $(( $(date +%s) - t_start ))s)"
+        return "$rc"
+    fi
 
     log_info "<<< DONE:  $name (耗时 $(( $(date +%s) - t_start ))s)"
     PIPELINE_CURRENT_STEP=""
